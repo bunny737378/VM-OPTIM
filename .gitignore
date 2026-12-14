@@ -17,3 +17,13 @@ local.properties
 .env
 debug.keystore
 .android-preview/
+.build-outputs/
+.env.example
+app/
+build.gradle.kts
+debug.keystore.base64
+gradle/
+gradle.properties
+gradlew
+metadata.json
+settings.gradle.kts

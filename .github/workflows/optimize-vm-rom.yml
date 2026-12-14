@@ -175,15 +175,10 @@ jobs:
               "com.google.android.gsf",
               "com.google.android.apps.nbu.files",
               "com.google.android.apps.wearables.maestro.companion",
-              # Crashing / heavy / duplicate bloatware
-              "ru.jjpuyitj.syhqjhzwg",   # Lucky Patcher (was throwing NPE in system_server)
-              "epic.studio.pro",          # Epic Studio Pro (heavy Xposed hooks in system_server)
-              "com.coderstory.toolkit",   # CorePatch
+              # Heavy / duplicate bloatware
               "com.tpraqlhvqtu.d",        # GameGuardian
               "app.lawnchair.play",       # Lawnchair (use lightweight stock Launcher3)
               "app.lawnchair.lawnicons",  # Lawnicons (61 MB)
-              "com.tempmail",             # TempMail (51 MB)
-              "com.f0x1d.logfox",         # LogFox
           }
           REMOVE_PREFIXES = (
               "com.google.android.trichromelibrary",
@@ -206,12 +201,7 @@ jobs:
                   "data/system/procexitstore/",
                   "data/system/package_cache/",
                   "data/user_de/0/com.android.packageinstaller/no_backup/",
-                  "data/local/tmp/26g05089",
-                  "data/local/tmp/d612j5",
-                  "data/ru.jjpuyitj.syhqjhzwg",
                   "storage/emulated/0/Android/data/catch_.me_.if_.you_.can_",
-                  "storage/emulated/0/Android/data/ru.jjpuyitj.syhqjhzwg",
-                  "storage/emulated/0/Android/data/epic.studio.pro",
                   "data/data/com.google.android.inputmethod.latin/files/superpacks/delight/main_tr_",
               )
               if any(name.startswith(p) for p in drop_exact_prefixes):
@@ -314,12 +304,10 @@ jobs:
               if db_file in zin.namelist():
                   zin.extract(db_file, tmpdir)
 
-          # Edit LSPosed modules_config.db: remove dropped Xposed modules & flush WAL
+          # Checkpoint LSPosed modules_config.db WAL cleanly (keeping Lucky Patcher, Epic Studio Pro, CorePatch)
           lspd_db = os.path.join(tmpdir, "data/adb/lspd/config/modules_config.db")
           conn = sqlite3.connect(lspd_db)
           cur = conn.cursor()
-          for pkg in ("ru.jjpuyitj.syhqjhzwg", "epic.studio.pro", "com.coderstory.toolkit"):
-              cur.execute("DELETE FROM modules WHERE module_pkg_name = ?", (pkg,))
           cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
           conn.commit()
           conn.close()
