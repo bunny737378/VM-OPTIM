@@ -477,7 +477,7 @@ jobs:
           write_file_bytes(mod_base + "post-fs-data.sh", post_fs_data, mode=0o755)
 
           service_sh = f"""#!/system/bin/sh
-          MODDIR=${{0%/*}}
+          MODDIR=\x24{{0%/*}}
 
           # Wait until Android finishes booting
           while [ "$(getprop sys.boot_completed)" != "1" ]; do
