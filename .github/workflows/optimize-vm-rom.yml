@@ -1,0 +1,609 @@
+name: Optimize Virtual Master A11 ROM
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom_url:
+        description: "Direct download URL for the Virtual Master ROM zip"
+        required: true
+        default: "https://tgfile2link-senpaii-v10.vercel.app/1279/BQACAgQAAxkBAAIDIGsfUL6DxtGjzGQXosnmo-KmRvMrAAIxJgACXwQ5UH5t72R7CnsyPQQ"
+      socks5_host:
+        description: "Default SOCKS5 proxy host"
+        required: true
+        default: "127.0.0.1"
+      socks5_port:
+        description: "Default SOCKS5 proxy port"
+        required: true
+        default: "9000"
+      display_resolution:
+        description: "VM display resolution (lower = much less lag on SD 4 Gen 2)"
+        type: choice
+        options:
+          - "720x1280"
+          - "540x960"
+          - "1080x1920"
+        default: "720x1280"
+
+jobs:
+  optimize-rom:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check disk space and tools
+        run: |
+          df -h
+          python3 --version
+          unzip -v | head -n 2
+
+      - name: Download source ROM zip (chunked range downloader)
+        env:
+          ROM_URL: ${{ github.event.inputs.rom_url }}
+        run: |
+          mkdir -p /tmp/vm_work/input /tmp/vm_work/assets /tmp/vm_work/output
+          python3 - <<'PY'
+          import os, sys, time, urllib.request
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+
+          url = os.environ["ROM_URL"]
+          out = "/tmp/vm_work/source_rom.zip"
+
+          req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              total = int(resp.headers.get("Content-Length", "0"))
+              accept_ranges = resp.headers.get("Accept-Ranges", "").lower()
+
+          print(f"Remote size: {total} bytes ({total/1024/1024:.2f} MB), Accept-Ranges: {accept_ranges}", flush=True)
+          if total <= 0 or "bytes" not in accept_ranges:
+              print("Fallback to single-stream download...", flush=True)
+              with urllib.request.urlopen(url, timeout=300) as r, open(out, "wb") as f:
+                  while True:
+                      buf = r.read(1024 * 1024)
+                      if not buf:
+                          break
+                      f.write(buf)
+              sys.exit(0)
+
+          with open(out, "wb") as f:
+              f.truncate(total)
+
+          chunk = 16 * 1024 * 1024
+          ranges = []
+          pos = 0
+          while pos < total:
+              end = min(pos + chunk - 1, total - 1)
+              ranges.append((pos, end))
+              pos = end + 1
+
+          def fetch(idx, start, end):
+              expected = end - start + 1
+              for attempt in range(8):
+                  try:
+                      r = urllib.request.Request(
+                          url,
+                          headers={"Range": f"bytes={start}-{end}", "User-Agent": "Mozilla/5.0"},
+                      )
+                      with urllib.request.urlopen(r, timeout=90) as resp:
+                          if resp.status not in (200, 206):
+                              raise RuntimeError(f"HTTP {resp.status}")
+                          data = resp.read()
+                          if len(data) != expected:
+                              raise RuntimeError(f"Short read {len(data)} != {expected}")
+                          with open(out, "r+b") as f:
+                              f.seek(start)
+                              f.write(data)
+                          return idx, expected
+                  except Exception as e:
+                      print(f"Chunk {idx+1}/{len(ranges)} retry {attempt+1}: {e}", flush=True)
+                      time.sleep(2 + attempt * 2)
+              raise RuntimeError(f"Failed chunk {idx+1}")
+
+          done = 0
+          with ThreadPoolExecutor(max_workers=4) as ex:
+              futs = [ex.submit(fetch, i, s, e) for i, (s, e) in enumerate(ranges)]
+              for fut in as_completed(futs):
+                  idx, n = fut.result()
+                  done += n
+                  print(f"Downloaded {done/1024/1024:.1f}/{total/1024/1024:.1f} MB", flush=True)
+          PY
+          unzip -tq /tmp/vm_work/source_rom.zip
+
+      - name: Download open-source stealth & SOCKS5 tools
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request, os
+
+          def download_latest(repo, match_fn, dest):
+              api = f"https://api.github.com/repos/{repo}/releases/latest"
+              req = urllib.request.Request(api, headers={"User-Agent": "vm-rom-optimizer"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  rel = json.loads(r.read())
+              for asset in rel.get("assets", []):
+                  if match_fn(asset["name"]):
+                      url = asset["browser_download_url"]
+                      print(f"Downloading {asset['name']} from {repo} ({rel.get('tag_name')})...", flush=True)
+                      req2 = urllib.request.Request(url, headers={"User-Agent": "vm-rom-optimizer"})
+                      with urllib.request.urlopen(req2, timeout=120) as r2, open(dest, "wb") as f:
+                          f.write(r2.read())
+                      return
+              raise RuntimeError(f"No matching asset in {repo}")
+
+          os.makedirs("/tmp/vm_work/assets", exist_ok=True)
+          # 1. Zygisk-Assistant (hides Magisk, Zygisk, root mounts)
+          download_latest("snake-4/Zygisk-Assistant", lambda n: n.endswith("-release.zip"), "/tmp/vm_work/assets/zygisk_assistant.zip")
+          # 2. Hide My Applist (LSPosed module to hide Magisk/LSPosed/MT Manager from apps)
+          download_latest("Dr-TSNG/Hide-My-Applist", lambda n: n.endswith("-release.apk"), "/tmp/vm_work/assets/hma.apk")
+          # 3. BypassRootCheckPro (LSPosed Java+Native C/C++ root & prop check bypass)
+          download_latest("gauravssnl/BypassRootCheckPro", lambda n: n.endswith(".apk"), "/tmp/vm_work/assets/bypassroot.apk")
+          # 4. SocksDroid (Lightweight SOCKS5 VPN proxy client)
+          download_latest("bndeff/socksdroid", lambda n: n.endswith(".apk"), "/tmp/vm_work/assets/socksdroid.apk")
+          PY
+          ls -lh /tmp/vm_work/assets
+
+      - name: Unpack, strip bloat/Google/crashers, add stealth & SOCKS5, repackage
+        env:
+          SOCKS5_HOST: ${{ github.event.inputs.socks5_host }}
+          SOCKS5_PORT: ${{ github.event.inputs.socks5_port }}
+          DISPLAY_RES: ${{ github.event.inputs.display_resolution }}
+        run: |
+          unzip -q /tmp/vm_work/source_rom.zip -d /tmp/vm_work/input
+          ls -lh /tmp/vm_work/input
+
+          python3 - <<'PY'
+          import os, re, shutil, sqlite3, tempfile, zipfile, xml.etree.ElementTree as ET
+
+          in_dir = "/tmp/vm_work/input"
+          assets_dir = "/tmp/vm_work/assets"
+          out_dir = "/tmp/vm_work/output"
+          socks_host = os.environ["SOCKS5_HOST"].strip()
+          socks_port = int(os.environ["SOCKS5_PORT"].strip())
+          res = os.environ["DISPLAY_RES"].strip()
+
+          res_map = {
+              "720x1280": (720, 1280, 320, "720p"),
+              "540x960": (540, 960, 240, "540p"),
+              "1080x1920": (1080, 1920, 480, "1080p"),
+          }
+          disp_w, disp_h, disp_dpi, disp_name = res_map[res]
+
+          # Packages to remove completely from data.zip
+          REMOVE_PACKAGES = {
+              # Google / Play bloat
+              "com.google.android.gms",
+              "com.android.vending",
+              "com.google.ar.core",
+              "com.google.android.safetycore",
+              "com.google.android.contactkeys",
+              "com.google.android.gsf",
+              "com.google.android.apps.nbu.files",
+              "com.google.android.apps.wearables.maestro.companion",
+              # Crashing / heavy / duplicate bloatware
+              "ru.jjpuyitj.syhqjhzwg",   # Lucky Patcher (was throwing NPE in system_server)
+              "epic.studio.pro",          # Epic Studio Pro (heavy Xposed hooks in system_server)
+              "com.coderstory.toolkit",   # CorePatch
+              "com.tpraqlhvqtu.d",        # GameGuardian
+              "app.lawnchair.play",       # Lawnchair (use lightweight stock Launcher3)
+              "app.lawnchair.lawnicons",  # Lawnicons (61 MB)
+              "com.tempmail",             # TempMail (51 MB)
+              "com.f0x1d.logfox",         # LogFox
+          }
+          REMOVE_PREFIXES = (
+              "com.google.android.trichromelibrary",
+              "catch_.me_.if_.you_.can_",
+          )
+
+          def is_removed_pkg(pkg: str) -> bool:
+              if not pkg:
+                  return False
+              return pkg in REMOVE_PACKAGES or any(pkg.startswith(p) for p in REMOVE_PREFIXES)
+
+          def should_drop_entry(name: str) -> bool:
+              # Remove ANR dumps, tombstones, verbose LSPosed crash logs, temp installers, caches
+              drop_exact_prefixes = (
+                  "data/anr/",
+                  "data/tombstones/",
+                  "data/adb/lspd/log/",
+                  "data/adb/lspd/log.old/",
+                  "data/system/procstats/",
+                  "data/system/procexitstore/",
+                  "data/system/package_cache/",
+                  "data/user_de/0/com.android.packageinstaller/no_backup/",
+                  "data/local/tmp/26g05089",
+                  "data/local/tmp/d612j5",
+                  "data/ru.jjpuyitj.syhqjhzwg",
+                  "storage/emulated/0/Android/data/catch_.me_.if_.you_.can_",
+                  "storage/emulated/0/Android/data/ru.jjpuyitj.syhqjhzwg",
+                  "storage/emulated/0/Android/data/epic.studio.pro",
+                  "data/data/com.google.android.inputmethod.latin/files/superpacks/delight/main_tr_",
+              )
+              if any(name.startswith(p) for p in drop_exact_prefixes):
+                  return True
+
+              # Drop /cache/ and /code_cache/ for remaining apps to save RAM/space
+              if "/cache/" in name or "/code_cache/" in name:
+                  return True
+
+              parts = name.split("/")
+              # data/app/~~hash==/pkg-hash==/...
+              if name.startswith("data/app/") and len(parts) >= 4 and parts[2].startswith("~~"):
+                  pkg = parts[3].split("-")[0]
+                  if is_removed_pkg(pkg):
+                      return True
+              # data/data/<pkg>/..., data/user/0/<pkg>/..., data/user_de/0/<pkg>/...
+              if len(parts) >= 3 and parts[0] == "data" and parts[1] == "data":
+                  if is_removed_pkg(parts[2]):
+                      return True
+              if len(parts) >= 4 and parts[0] == "data" and parts[1] in ("user", "user_de"):
+                  if is_removed_pkg(parts[3]):
+                      return True
+              # storage/emulated/0/Android/data/<pkg>/...
+              if name.startswith("storage/emulated/0/Android/data/") and len(parts) >= 6:
+                  if is_removed_pkg(parts[5]):
+                      return True
+              # data/system/slice/client_<pkg>@0
+              if name.startswith("data/system/slice/"):
+                  for pkg in REMOVE_PACKAGES:
+                      if pkg in name:
+                          return True
+              # WAL/SHM files for DBs we rewrite cleanly
+              if name in (
+                  "data/adb/lspd/config/modules_config.db-shm",
+                  "data/adb/lspd/config/modules_config.db-wal",
+              ):
+                  return True
+              return False
+
+          # 1. Update vm_config.xml
+          vm_cfg_path = os.path.join(in_dir, "vm_config.xml")
+          with open(vm_cfg_path, "r", encoding="utf-8") as f:
+              vm_xml = f.read()
+
+          def replace_xml_val(xml_str, tag, name_attr, new_val):
+              pattern = rf'(<{tag}\s+name="{re.escape(name_attr)}"\s+value=")[^"]*("\s*/>)'
+              if re.search(pattern, xml_str):
+                  return re.sub(pattern, rf'\g<1>{new_val}\g<2>', xml_str)
+              pattern2 = rf'(<{tag}\s+name="{re.escape(name_attr)}"[^>]*>)[^<]*(</{tag}>)'
+              return re.sub(pattern2, rf'\g<1>{new_val}\g<2>', xml_str)
+
+          vm_xml = replace_xml_val(vm_xml, "boolean", "play_enabled", "false")
+          vm_xml = replace_xml_val(vm_xml, "boolean", "adb_enabled", "false")
+          vm_xml = replace_xml_val(vm_xml, "int", "display_width", str(disp_w))
+          vm_xml = replace_xml_val(vm_xml, "int", "display_height", str(disp_h))
+          vm_xml = replace_xml_val(vm_xml, "int", "display_dpi", str(disp_dpi))
+          vm_xml = replace_xml_val(vm_xml, "string", "display_config_name", disp_name)
+          vm_xml = replace_xml_val(vm_xml, "string", "name", "A11 Lite Stealth V1")
+          # Fix Pixel 4 device mismatch (marlin -> flame)
+          for p_attr in ("prop.ro.product.name", "prop.ro.product.device", "prop.default.ro.product.name", "prop.default.ro.product.device"):
+              vm_xml = replace_xml_val(vm_xml, "string", p_attr, "flame")
+          # Clear play_uri inside escaped JSON config strings
+          vm_xml = vm_xml.replace("&quot;play_uri&quot;:&quot;asset:\\/\\/\\/plugins\\/play.zip&quot;", "&quot;play_uri&quot;:&quot;&quot;")
+
+          with open(os.path.join(out_dir, "vm_config.xml"), "w", encoding="utf-8") as f:
+              f.write(vm_xml)
+
+          # 2. Rewrite data.zip preserving original ZipInfo permissions & symlinks
+          zin = zipfile.ZipFile(os.path.join(in_dir, "data.zip"), "r")
+          out_data_zip = os.path.join(out_dir, "data.zip")
+          zout = zipfile.ZipFile(out_data_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6)
+
+          tmpdir = tempfile.mkdtemp()
+
+          def write_file_bytes(arcname, data_bytes, mode=0o644):
+              zi = zipfile.ZipInfo(arcname)
+              zi.date_time = (2026, 2, 8, 1, 50, 0)
+              zi.create_system = 3  # Unix
+              zi.external_attr = (0o100000 | mode) << 16
+              zi.compress_type = zipfile.ZIP_DEFLATED
+              zout.writestr(zi, data_bytes)
+
+          def write_dir_entry(arcname, mode=0o755):
+              if not arcname.endswith("/"):
+                  arcname += "/"
+              zi = zipfile.ZipInfo(arcname)
+              zi.date_time = (2026, 2, 8, 1, 50, 0)
+              zi.create_system = 3
+              zi.external_attr = ((0o040000 | mode) << 16) | 0x10
+              zi.compress_type = zipfile.ZIP_STORED
+              zout.writestr(zi, b"")
+
+          # Extract DBs that need SQL edits (along with WAL/SHM so sqlite merges cleanly)
+          for db_file in (
+              "data/adb/lspd/config/modules_config.db",
+              "data/adb/lspd/config/modules_config.db-shm",
+              "data/adb/lspd/config/modules_config.db-wal",
+              "data/adb/magisk.db",
+          ):
+              if db_file in zin.namelist():
+                  zin.extract(db_file, tmpdir)
+
+          # Edit LSPosed modules_config.db: remove dropped Xposed modules & flush WAL
+          lspd_db = os.path.join(tmpdir, "data/adb/lspd/config/modules_config.db")
+          conn = sqlite3.connect(lspd_db)
+          cur = conn.cursor()
+          for pkg in ("ru.jjpuyitj.syhqjhzwg", "epic.studio.pro", "com.coderstory.toolkit"):
+              cur.execute("DELETE FROM modules WHERE module_pkg_name = ?", (pkg,))
+          cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+          conn.commit()
+          conn.close()
+
+          # Edit magisk.db: keep Zygisk ON (1), set Enforce DenyList OFF (0) for Zygisk-Assistant
+          magisk_db = os.path.join(tmpdir, "data/adb/magisk.db")
+          mconn = sqlite3.connect(magisk_db)
+          mcur = mconn.cursor()
+          mcur.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('zygisk', 1)")
+          mcur.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('denylist', 0)")
+          mconn.commit()
+          mconn.close()
+
+          # Copy & transform entries from original data.zip
+          kept_count = 0
+          dropped_count = 0
+          for info in zin.infolist():
+              name = info.filename
+              if should_drop_entry(name):
+                  dropped_count += 1
+                  continue
+
+              data = zin.read(name)
+
+              if name == "data/adb/lspd/config/modules_config.db":
+                  with open(lspd_db, "rb") as f:
+                      data = f.read()
+              elif name == "data/adb/magisk.db":
+                  with open(magisk_db, "rb") as f:
+                      data = f.read()
+              elif name == "data/system/packages.list":
+                  lines = data.decode("utf-8", errors="replace").splitlines()
+                  kept_lines = [l for l in lines if l.strip() and not is_removed_pkg(l.split()[0])]
+                  data = ("\n".join(kept_lines) + "\n").encode("utf-8")
+              elif name == "data/system/packages.xml":
+                  txt = data.decode("utf-8", errors="replace")
+                  # Remove <package name="...">...</package> or self-closing <package .../> for removed pkgs
+                  for pkg in sorted(REMOVE_PACKAGES):
+                      txt = re.sub(
+                          rf'\s*<package\s+name="{re.escape(pkg)}"[^>]*(?:/>|>.*?</package>)',
+                          "",
+                          txt,
+                          flags=re.DOTALL,
+                      )
+                  for pref in REMOVE_PREFIXES:
+                      txt = re.sub(
+                          rf'\s*<package\s+name="{re.escape(pref)}[^"]*"[^>]*(?:/>|>.*?</package>)',
+                          "",
+                          txt,
+                          flags=re.DOTALL,
+                      )
+                  data = txt.encode("utf-8")
+              elif name == "data/system/users/0/package-restrictions.xml":
+                  txt = data.decode("utf-8", errors="replace")
+                  for pkg in sorted(REMOVE_PACKAGES):
+                      txt = re.sub(
+                          rf'\s*<pkg\s+name="{re.escape(pkg)}"[^>]*(?:/>|>.*?</pkg>)',
+                          "",
+                          txt,
+                          flags=re.DOTALL,
+                      )
+                  for pref in REMOVE_PREFIXES:
+                      txt = re.sub(
+                          rf'\s*<pkg\s+name="{re.escape(pref)}[^"]*"[^>]*(?:/>|>.*?</pkg>)',
+                          "",
+                          txt,
+                          flags=re.DOTALL,
+                      )
+                  # Switch default launcher back to stock Launcher3QuickStep
+                  txt = txt.replace(
+                      'app.lawnchair.play/app.lawnchair.LawnchairLauncher',
+                      'com.android.launcher3/.uioverrides.QuickstepLauncher',
+                  )
+                  txt = re.sub(r'\s*<set name="com\.android\.launcher3/\.uioverrides\.QuickstepLauncher"\s*/>', '', txt)
+                  data = txt.encode("utf-8")
+              elif name == "data/system/users/0/registered_services/android.content.SyncAdapter.xml":
+                  txt = data.decode("utf-8", errors="replace")
+                  txt = re.sub(r'\s*<service[^>]*accountType="com\.google"[^>]*/>', "", txt)
+                  data = txt.encode("utf-8")
+              elif name == "data/system/users/0/settings_global.xml":
+                  txt = data.decode("utf-8", errors="replace")
+                  updates = {
+                      "window_animation_scale": "0.5",
+                      "transition_animation_scale": "0.5",
+                      "animator_duration_scale": "0.5",
+                      "verifier_verify_adb_installs": "0",
+                      "package_verifier_enable": "0",
+                      "adb_enabled": "0",
+                  }
+                  for k, v in updates.items():
+                      txt = re.sub(
+                          rf'(<setting\b[^>]*\bname="{re.escape(k)}"[^>]*\bvalue=")[^"]*(")',
+                          rf'\g<1>{v}\g<2>',
+                          txt,
+                      )
+                  data = txt.encode("utf-8")
+
+              # Preserve original ZipInfo metadata (permissions, symlink bits, etc.)
+              new_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+              new_info.create_system = info.create_system
+              new_info.external_attr = info.external_attr
+              new_info.flag_bits = info.flag_bits
+              new_info.compress_type = zipfile.ZIP_STORED if info.is_dir() or info.file_size == 0 else zipfile.ZIP_DEFLATED
+              zout.writestr(new_info, data)
+              kept_count += 1
+
+          # 3. Inject Zygisk-Assistant Magisk module into data/adb/modules/zygisk_assistant/
+          write_dir_entry("data/adb/modules/zygisk_assistant/", 0o755)
+          with zipfile.ZipFile(os.path.join(assets_dir, "zygisk_assistant.zip"), "r") as zza:
+              for zi in zza.infolist():
+                  if zi.filename.startswith("META-INF/"):
+                      continue
+                  arc = "data/adb/modules/zygisk_assistant/" + zi.filename
+                  if zi.is_dir():
+                      write_dir_entry(arc, 0o755)
+                  else:
+                      mode = 0o755 if (zi.filename.endswith(".sh") or zi.filename.endswith(".so")) else 0o644
+                      write_file_bytes(arc, zza.read(zi.filename), mode=mode)
+
+          # 4. Inject preinstall APKs into data/local/tmp/preinstall/
+          write_dir_entry("data/local/tmp/preinstall/", 0o755)
+          for apk_name in ("socksdroid.apk", "hma.apk", "bypassroot.apk"):
+              with open(os.path.join(assets_dir, apk_name), "rb") as f:
+                  write_file_bytes(f"data/local/tmp/preinstall/{apk_name}", f.read(), mode=0o644)
+
+          # 5. Inject custom Magisk module: vm_stealth_perf (anti-VM, anti-root props, perf, SOCKS5 auto-setup)
+          mod_base = "data/adb/modules/vm_stealth_perf/"
+          write_dir_entry(mod_base, 0o755)
+
+          module_prop = (
+              "id=vm_stealth_perf\n"
+              "name=VM Stealth, Performance & SOCKS5\n"
+              "version=v1.0\n"
+              "versionCode=1\n"
+              "author=CustomWorkflow\n"
+              "description=Spoofs VM/emulator props after boot, optimizes RAM/ART, auto-configures SocksDroid 127.0.0.1:9000.\n"
+          ).encode("utf-8")
+          write_file_bytes(mod_base + "module.prop", module_prop, mode=0o644)
+
+          post_fs_data = (
+              "#!/system/bin/sh\n"
+              "# Safe early props (do NOT change egl/vulkan/audio HAL driver props before boot!)\n"
+              "resetprop ro.product.device flame\n"
+              "resetprop ro.product.name flame\n"
+              "resetprop ro.product.odm.device flame\n"
+              "resetprop ro.product.vendor.device flame\n"
+              "resetprop ro.product.system.device flame\n"
+              "resetprop ro.product.system.name flame\n"
+              "resetprop ro.product.system.model \"Pixel 4\"\n"
+              "resetprop ro.build.fingerprint \"google/flame/flame:11/RQ3A.211001.001/7641976:user/release-keys\"\n"
+              "resetprop ro.system.build.fingerprint \"google/flame/flame:11/RQ3A.211001.001/7641976:user/release-keys\"\n"
+              "resetprop ro.vendor.build.fingerprint \"google/flame/flame:11/RQ3A.211001.001/7641976:user/release-keys\"\n"
+              "resetprop ro.bootimage.build.fingerprint \"google/flame/flame:11/RQ3A.211001.001/7641976:user/release-keys\"\n"
+              "resetprop ro.odm.build.fingerprint \"google/flame/flame:11/RQ3A.211001.001/7641976:user/release-keys\"\n"
+              "resetprop ro.build.tags release-keys\n"
+              "resetprop ro.build.type user\n"
+              "resetprop ro.debuggable 0\n"
+              "resetprop ro.secure 1\n"
+              "resetprop ro.boot.verifiedbootstate green\n"
+              "resetprop ro.boot.flash.locked 1\n"
+              "resetprop ro.boot.vbmeta.device_state locked\n"
+              "resetprop ro.boot.warranty_bit 0\n"
+              "resetprop -p persist.device_config.runtime_native.usap_pool_enabled true\n"
+              "resetprop dalvik.vm.heapgrowthlimit 256m\n"
+              "resetprop dalvik.vm.heapsize 384m\n"
+          ).encode("utf-8")
+          write_file_bytes(mod_base + "post-fs-data.sh", post_fs_data, mode=0o755)
+
+          service_sh = f"""#!/system/bin/sh
+          MODDIR=${{0%/*}}
+
+          # Wait until Android finishes booting
+          while [ "$(getprop sys.boot_completed)" != "1" ]; do
+            sleep 2
+          done
+          sleep 3
+
+          # 1. Post-boot VM/Emulator property spoofing (safe after HALs/SurfaceFlinger already loaded)
+          resetprop ro.hardware qcom
+          resetprop ro.boot.hardware qcom
+          resetprop ro.hardware.egl adreno
+          resetprop ro.hardware.vulkan adreno
+          resetprop ro.hardware.power qcom
+          resetprop ro.hardware.audio.primary msmnile
+          for p in ro.kernel.qemu ro.boot.qemu qemu.hw.mainkeys ro.boottime.goldfish-logcat \\
+                   ro.vm.host.ip ro.vm.host.mac ro.vm.host.wifi_bssid ro.vm.host.wifi_name \\
+                   ro.vm.host.wlan_ip ro.vm.host.wlan_mac ro.vm.host.build.version.sdk; do
+            resetprop --delete "$p" 2>/dev/null || true
+          done
+
+          # 2. Stop heavy background tracing/profiling daemons to free RAM & CPU
+          for svc in traced traced_probes statsd heapprofd; do
+            stop "$svc" 2>/dev/null || true
+          done
+
+          # 3. Snappy UI & disable debug/verifier flags
+          settings put global window_animation_scale 0.5
+          settings put global transition_animation_scale 0.5
+          settings put global animator_duration_scale 0.5
+          settings put global adb_enabled 0
+          settings put global development_settings_enabled 0
+          settings put global verifier_verify_adb_installs 0
+          settings put global package_verifier_enable 0
+
+          # 4. First-boot install of SocksDroid, Hide My Applist, BypassRootCheckPro
+          PRE="/data/local/tmp/preinstall"
+          if [ ! -f "$PRE/.done" ]; then
+            pm install -r "$PRE/socksdroid.apk" >/dev/null 2>&1 || true
+            pm install -r "$PRE/hma.apk" >/dev/null 2>&1 || true
+            pm install -r "$PRE/bypassroot.apk" >/dev/null 2>&1 || true
+            touch "$PRE/.done"
+          fi
+
+          # 5. Pre-configure & auto-start SocksDroid SOCKS5 ({socks_host}:{socks_port}, no auth)
+          if pm path net.typeblog.socks >/dev/null 2>&1; then
+            cmd appops set net.typeblog.socks ACTIVATE_VPN allow 2>/dev/null || true
+            PREF_DIR="/data/data/net.typeblog.socks/shared_prefs"
+            PREF_FILE="$PREF_DIR/profile.xml"
+            if [ ! -f "$PREF_FILE" ]; then
+              mkdir -p "$PREF_DIR"
+              cat <<'EOF' > "$PREF_FILE"
+          <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+          <map>
+              <string name="Defaultserver">{socks_host}</string>
+              <int name="Defaultport" value="{socks_port}" />
+              <boolean name="Defaultuserpw" value="false" />
+              <string name="Defaultusername"></string>
+              <string name="Defaultpassword"></string>
+              <string name="Defaultroute">all</string>
+              <string name="Defaultdns">8.8.8.8</string>
+              <int name="Defaultdns_port" value="53" />
+              <boolean name="Defaultperapp" value="false" />
+              <boolean name="Defaultappbypass" value="false" />
+              <string name="Defaultapplist"></string>
+              <boolean name="Defaultipv6" value="false" />
+              <boolean name="Defaultudp" value="false" />
+              <boolean name="Defaultauto" value="true" />
+          </map>
+          EOF
+              UID_GID=$(stat -c "%u:%g" /data/data/net.typeblog.socks 2>/dev/null || echo "")
+              if [ -n "$UID_GID" ]; then
+                chown -R "$UID_GID" "$PREF_DIR"
+              fi
+              chmod 771 "$PREF_DIR"
+              chmod 660 "$PREF_FILE"
+            fi
+            am broadcast -a android.intent.action.BOOT_COMPLETED -n net.typeblog.socks/.BootReceiver -f 0x00000020 >/dev/null 2>&1 || true
+          fi
+          """.lstrip()
+          # Dedent accidental leading spaces in the heredoc lines
+          service_sh_clean = "\n".join(line[10:] if line.startswith("          ") else line for line in service_sh.splitlines()) + "\n"
+          write_file_bytes(mod_base + "service.sh", service_sh_clean.encode("utf-8"), mode=0o755)
+
+          zin.close()
+          zout.close()
+          shutil.rmtree(tmpdir, ignore_errors=True)
+          print(f"data.zip rebuilt: kept {kept_count} entries, dropped {dropped_count} bloat/junk entries", flush=True)
+
+          # 6. Copy untouched encrypted base images (skip play.zip!)
+          for fname in ("rom.zip", "magisk.zip", "superuser.zip"):
+              src = os.path.join(in_dir, fname)
+              if os.path.exists(src):
+                  shutil.copy2(src, os.path.join(out_dir, fname))
+
+          # 7. Package final Virtual Master ROM zip
+          final_zip = "/tmp/vm_work/Virtual_Master_A11_Lite_Stealth_V1.zip"
+          with zipfile.ZipFile(final_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf_final:
+              for fname in ("data.zip", "rom.zip", "superuser.zip", "magisk.zip", "vm_config.xml"):
+                  fpath = os.path.join(out_dir, fname)
+                  if os.path.exists(fpath):
+                      # data.zip/rom.zip/magisk.zip are already compressed, store them fast
+                      comp = zipfile.ZIP_DEFLATED if fname == "vm_config.xml" else zipfile.ZIP_STORED
+                      zf_final.write(fpath, arcname=fname, compress_type=comp)
+
+          print("Final ROM size:", os.path.getsize(final_zip), "bytes", flush=True)
+          PY
+
+          ls -lh /tmp/vm_work/output/ /tmp/vm_work/Virtual_Master_A11_Lite_Stealth_V1.zip
+          unzip -tq /tmp/vm_work/Virtual_Master_A11_Lite_Stealth_V1.zip
+          unzip -tq /tmp/vm_work/output/data.zip
+
+      - name: Upload Optimized ROM Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Virtual_Master_A11_Lite_Stealth_V1
+          path: /tmp/vm_work/Virtual_Master_A11_Lite_Stealth_V1.zip
+          retention-days: 7
